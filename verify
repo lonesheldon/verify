@@ -1,0 +1,641 @@
+#!/bin/bash
+# verify - file integrity, step by step. read only. arrow-key menus.
+VERSION=0.1
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+  echo "verify needs bash 4.4 or newer"; exit 1
+fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -o pipefail
+[[ $1 == -h || $1 == --help ]] && { echo "usage: verify [--ascii]"; exit 0; }
+[ -t 0 ] && [ -t 1 ] || { echo "verify needs a terminal"; exit 1; }
+
+ASCII=0; [[ $1 == --ascii || $TERM == linux ]] && ASCII=1
+if ((ASCII)); then
+  HR='-' OKM='+' BADM='x' PTR='>' ON='*' OFF='o' ARR='->'
+  KEYS='up/down move | enter select | left back | q quit'
+else
+  HR='─' OKM='✔' BADM='✘' PTR='❯' ON='●' OFF='○' ARR='→'
+  KEYS='↑↓ move · enter select · ← back · q quit'
+fi
+if ((ASCII)); then
+  BF='#'; BE='-'; SPIN=('|' '/' '-' '\')
+else
+  BF='█'; BE='░'; SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+fi
+C=$'\e[36m' G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' D=$'\e[38;5;250m' B=$'\e[1m' N=$'\e[0m'
+((ASCII)) && D=$'\e[37m'
+
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/verify
+mkdir -p "$STATE"; LOGF=$STATE/verify.log
+AWKCRC="awk '/UDMA_CRC/{print \$NF}'"
+read -r -d '' LOOP <<'LOOPEND'
+while IFS= read -r -d '' f; do pv -N "$f" "$f" | sha256sum | F="$f" awk '{print $1"  "ENVIRON["F"]}'; done
+LOOPEND
+
+T=""; STEP_NAMES=(); STEP_I=0; SEL=0; MENU_CUR=0
+PASSES=2; ALGOS=all; WANT=""; CABLE=1
+
+# ── helpers ─────────────────────────────────────────────
+cleanup(){ [ -n "$T" ] && rm -rf "$T"; printf '\e[?25h'; }
+trap cleanup EXIT
+trap 'cleanup; echo; echo " aborted"; exit 130' INT
+log(){ printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOGF" 2>/dev/null; }
+clean(){ printf '%s' "$*" | tr -d '\000-\037\177'; }
+q(){ printf '%q' "$1"; }
+hum(){ numfmt --to=iec --suffix=B "$1"; }
+cols(){ local c; c=$(tput cols 2>/dev/null || echo 80); ((c>78)) && c=78; echo "$c"; }
+rule(){ local n=$(( $(cols) - 2 )) s='' i; for ((i=0;i<n;i++)); do s+=$HR; done; printf ' %s%s%s\n' "$D" "$s" "$N"; }
+trunc(){ local w=$(( $(cols) - 8 )) s; s=$(clean "$1"); ((${#s}>w)) && s="${s:0:w-3}..."; printf '%s' "$s"; }
+kv(){ printf '   %s%-8s%s %s\n' "$D" "$1" "$N" "$2"; }
+ok(){ echo "   ${G}$OKM${N} $1"; }
+bad(){ echo "   ${R}$BADM${N} $1"; }
+warn(){ echo "   ${Y}!${N} $1"; }
+anykey(){ echo; echo " ${D}press any key${N}"; IFS= read -rsn1; }
+
+LOGO=(
+'██╗   ██╗███████╗██████╗ ██╗███████╗██╗   ██╗'
+'██║   ██║██╔════╝██╔══██╗██║██╔════╝╚██╗ ██╔╝'
+'██║   ██║█████╗  ██████╔╝██║█████╗   ╚████╔╝ '
+'╚██╗ ██╔╝██╔══╝  ██╔══██╗██║██╔══╝    ╚██╔╝  '
+' ╚████╔╝ ███████╗██║  ██║██║██║        ██║   '
+'  ╚═══╝  ╚══════╝╚═╝  ╚═╝╚═╝╚═╝        ╚═╝   '
+)
+LOGO_COL=(51 45 39 33 27 63)
+title_block(){
+  local i lines
+  lines=$(tput lines 2>/dev/null || echo 24)
+  if ((${#STEP_NAMES[@]}==0 && ASCII==0 && lines>=26)); then
+    for i in "${!LOGO[@]}"; do printf '  \e[38;5;%sm%s%s\n' "${LOGO_COL[i]}" "${LOGO[i]}" "$N"; done
+    echo "  ${D}file integrity, step by step · v$VERSION${N}"
+  else
+    echo " ${B}${C}verify${N}${D}  file integrity, step by step · v$VERSION${N}"
+  fi
+}
+
+header(){
+  printf '\e[H\e[J\n'
+  title_block
+  if ((${#STEP_NAMES[@]})); then
+    local s=" " i
+    for i in "${!STEP_NAMES[@]}"; do
+      if ((i==STEP_I)); then s+="${C}${B}$ON ${STEP_NAMES[i]}${N}  "
+      elif ((i<STEP_I)); then s+="${G}$ON${N} ${D}${STEP_NAMES[i]}${N}  "
+      else s+="${D}$OFF ${STEP_NAMES[i]}${N}  "; fi
+    done
+    echo "$s"
+  fi
+  rule; echo
+}
+
+need(){ # need CMD PACKAGE
+  command -v "$1" >/dev/null && return 0
+  header; echo " ${Y}missing: $1${N}  (package: $2)"
+  if command -v apt-get >/dev/null; then
+    printf ' install it now with sudo apt install %s ? [y/N] ' "$2"; local a; read -rn1 a; echo
+    [[ $a == [yY] ]] && sudo apt-get install -y "$2" && return 0
+  fi
+  return 1
+}
+
+# ── arrow-key menu ──────────────────────────────────────
+# menu TITLE HINT items...  -> SEL ; returns 0 select, 1 back, 2 quit
+menu(){
+  local title=$1 hint=$2; shift 2
+  local -a it=("$@"); local n=${#it[@]} cur=$MENU_CUR top=0 rows i k k2 lab
+  MENU_CUR=0; ((cur>=n)) && cur=0
+  rows=$(( $(tput lines 2>/dev/null || echo 24) - 12 )); ((rows<4)) && rows=4
+  printf '\e[?25l'
+  while :; do
+    ((cur<top)) && top=$cur; ((cur>=top+rows)) && top=$((cur-rows+1))
+    header
+    echo " ${B}$title${N}"; [ -n "$hint" ] && echo " ${D}$hint${N}"; echo
+    for ((i=top; i<n && i<top+rows; i++)); do
+      lab=${it[i]}; ((i<9)) && lab="$((i+1)). $lab"
+      if ((i==cur)); then printf ' %s%s %s%s\n' "$C$B" "$PTR" "$lab" "$N"
+      else printf '   %s\n' "$lab"; fi
+    done
+    ((n>rows)) && echo " ${D}($((cur+1))/$n)${N}"
+    echo; echo " ${D}$KEYS${N}"
+    IFS= read -rsn1 k || return 2
+    case $k in
+      $'\e') k2=''; read -rsn2 -t 0.05 k2
+        case $k2 in
+          '[A') cur=$(( (cur+n-1)%n ));;
+          '[B') cur=$(( (cur+1)%n ));;
+          '[C') SEL=$cur; return 0;;
+          '[1'|'[2'|'[3'|'[4'|'[5'|'[6') read -rsn1 -t 0.05 k2;;
+          *) return 1;;
+        esac;;
+      k) cur=$(( (cur+n-1)%n ));;
+      j) cur=$(( (cur+1)%n ));;
+      '') SEL=$cur; return 0;;
+      $'\x7f'|b|0) return 1;;
+      q) return 2;;
+      [1-9]) ((k<=n)) && { SEL=$((k-1)); return 0; };;
+    esac
+  done
+}
+
+# typed prompt -> ANS ; 1 if '<' or Ctrl+D
+prompt(){
+  header; echo " ${B}$1${N}"; [ -n "$2" ] && echo -e " ${D}$2${N}"; echo
+  printf '\e[?25h'
+  IFS= read -re -p " > " ANS || { printf '\e[?25l'; return 1; }
+  printf '\e[?25l'
+  [[ $ANS == '<' ]] && return 1
+  return 0
+}
+
+unquote(){
+  local p=$1 sq="'" dq='"'
+  if [[ $p =~ ^[[:space:]]*${sq}(.*)${sq}[[:space:]]*$ ]]; then p=${BASH_REMATCH[1]}
+  elif [[ $p =~ ^[[:space:]]*${dq}(.*)${dq}[[:space:]]*$ ]]; then p=${BASH_REMATCH[1]}
+  elif [[ $p =~ ^[[:space:]]*[${sq}${dq}](.*)$ ]]; then p=${BASH_REMATCH[1]}
+  else p=$(printf '%s' "$p" | sed 's/\\\(.\)/\1/g'); fi
+  printf '%s' "${p/#\~/$HOME}"
+}
+
+# browse DIR KIND(f|d) -> PICKED ; 1 = backed out
+browse(){
+  local d=$1 kind=$2 start=$1 e t nm sz i
+  while :; do
+    local -a names=() labels=() kinds=()
+    if [ "$kind" = d ]; then names+=("$d"); kinds+=(use); labels+=("${G}[ use this folder ]${N}"); fi
+    if [ "$d" != / ]; then names+=("$(dirname "$d")"); kinds+=(dir); labels+=("../  (up)"); fi
+    while IFS= read -r -d '' e; do
+      t=${e:0:1}; nm=${e:2}
+      if [ "$t" = d ]; then
+        names+=("${d%/}/$nm"); kinds+=(dir); labels+=("$(clean "$nm")/")
+      else
+        [ "$kind" = d ] && continue
+        sz=$(stat -c %s -- "${d%/}/$nm" 2>/dev/null || echo 0)
+        names+=("${d%/}/$nm"); kinds+=(file); labels+=("$(clean "$nm")  ${D}$(hum "$sz")${N}")
+      fi
+    done < <(find "$d" -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -printf '%y %f\0' 2>/dev/null | sort -z)
+    menu "browse: $(clean "$d")" "enter opens a folder or picks a file · ← goes up" "${labels[@]}"
+    case $? in
+      1|2) { [ "$d" = "$start" ] || [ "$d" = / ]; } && return 1; d=$(dirname "$d"); continue;;
+    esac
+    case ${kinds[SEL]} in
+      use|file) PICKED=${names[SEL]}; return 0;;
+      dir) d=${names[SEL]};;
+    esac
+  done
+}
+
+# ask_path TITLE KIND(f|d|out) [DEFAULT] -> PICKED ; 1 = back
+ask_path(){
+  local title=$1 kind=$2 def=$3 p msg="" hint typed t par
+  while :; do
+    case $kind in
+      f)   hint="a file. drag it in, or type the path (tab completes). Enter alone browses.";;
+      d)   hint="a folder. drag it in, or type the path. Enter alone browses.";;
+      out) hint="a file name to save to.";;
+    esac
+    [ -n "$def" ] && hint+="\n Enter = $(clean "$def")"
+    [ -n "$msg" ] && hint+="\n ${R}$msg${D}"
+    hint+="\n '<' then Enter goes back."
+    prompt "$title" "$hint" || return 1
+    typed=1
+    if [ -z "$ANS" ]; then
+      if [ -n "$def" ]; then p=$def; elif [ "$kind" != out ]; then p=$PWD; typed=0
+      else msg="type a path"; continue; fi
+    else p=$(unquote "$ANS"); fi
+    if [ ! -e "$p" ]; then
+      local base tb n
+      par=$(dirname "$p"); base=${p##*/}; tb=${base%"${base##*[! ]}"}
+      if [ -d "$par" ] && [ -n "$tb" ]; then
+        while IFS= read -r -d '' t; do
+          n=${t##*/}; n=${n%"${n##*[! ]}"}
+          [ "$n" = "$tb" ] && { p=$t; break; }
+        done < <(find "$par" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+      fi
+    fi
+    case $kind in
+      f) if [ -f "$p" ]; then
+           [ -r "$p" ] && { PICKED=$p; return 0; }; msg="can't read that file"
+         elif [ -d "$p" ]; then browse "$p" f && return 0; msg=""
+         else msg="not found: $(clean "$p")"; fi;;
+      d) if [ -d "$p" ]; then
+           ((typed)) && { PICKED=$p; return 0; }
+           browse "$p" d && return 0; msg=""
+         else msg="not a folder: $(clean "$p")"; fi;;
+      out) par=$(dirname "$p")
+         if [ -d "$p" ]; then msg="that's a folder, give a file name"
+         elif [ -w "$par" ]; then PICKED=$p; return 0
+         else msg="can't write in $(clean "$par")"; fi;;
+    esac
+  done
+}
+
+# ── drive / file facts ──────────────────────────────────
+detect_dev(){
+  SRC=$(findmnt -no SOURCE -T "$1" 2>/dev/null); SRC=${SRC%%\[*}
+  FSTYPE=$(findmnt -no FSTYPE -T "$1" 2>/dev/null)
+  DEV=$(lsblk -no pkname "$SRC" 2>/dev/null | head -1); TRAN=""
+  [ -n "$DEV" ] && TRAN=$(lsblk -dno TRAN "/dev/$DEV" 2>/dev/null | tr -d ' ')
+}
+direct_ok(){ dd if="$1" of=/dev/null bs=4k count=1 iflag=direct 2>/dev/null && echo iflag=direct; }
+
+# ── plan ────────────────────────────────────────────────
+add(){ PLAN_REASON+=("$1"); PLAN_CMD+=("$2"); PLAN_TAG+=("$3"); }
+newplan(){ PLAN_REASON=(); PLAN_CMD=(); PLAN_TAG=(); PLAN_NOTES=(); }
+
+hashcmd(){ # file size tag algos dflag
+  local s="dd if=$(q "$1") bs=4M $5 status=none | pv -ptebr -s $2 -N $3 |"
+  [ "$4" = all ] && s+=" tee >(md5sum | cut -d' ' -f1 > \"\$T/$3.md5\") >(sha1sum | cut -d' ' -f1 > \"\$T/$3.sha1\") |"
+  s+=" sha256sum | cut -d' ' -f1 > \"\$T/$3.sha256\""
+  printf '%s' "$s"
+}
+
+build_file(){
+  newplan; local df al=""
+  df=$(direct_ok "$F")
+  LIST=sha256; [ "$ALGOS" = all ] && LIST="md5 sha1 sha256"
+  if [ -n "$WANT" ]; then
+    case ${#WANT} in 32) al=md5;; 40) al=sha1;; *) al=sha256;; esac
+    if [ "$al" != sha256 ] && [ "$ALGOS" != all ]; then
+      ALGOS=all; LIST="md5 sha1 sha256"; PLAN_NOTES+=("hashes set to all three so $al can be compared")
+    fi
+  fi
+  WAL=$al
+  [ -z "$df" ] && PLAN_NOTES+=("this file system can't bypass the cache, pass 2 may come from RAM (fine if the file is bigger than your RAM)")
+  ((CABLE)) && add "note the SATA cable error counter before reading" "sudo smartctl -A /dev/$DEV | $AWKCRC | tee \"\$T/crc0\"" crc0
+  add "read the whole file once and hash it (pass 1)" "$(hashcmd "$F" "$SIZE" p1 "$ALGOS" "$df")" p1
+  if ((PASSES==2)); then
+    add "read it again. a healthy drive and cable give identical hashes" "$(hashcmd "$F" "$SIZE" p2 "$ALGOS" "$df")" p2
+    add "compare pass 1 with pass 2" 'for a in '"$LIST"'; do cmp -s "$T/p1.$a" "$T/p2.$a" && echo "$a  same" || echo "$a  DIFFERENT"; done' cmp
+  fi
+  ((CABLE)) && add "read the cable error counter again. it should not have moved" "sudo smartctl -A /dev/$DEV | $AWKCRC | tee \"\$T/crc1\"" crc1
+  [ -n "$WANT" ] && add "compare with the hash from the source ($al)" '[ "$(cat "$T/p1.'"$al"'")" = '"$(q "$WANT")"' ] && echo MATCH || echo MISMATCH' want
+  return 0
+}
+
+build_compare(){
+  newplan; local da db
+  da=$(direct_ok "$F"); db=$(direct_ok "$F2")
+  add "read the ORIGINAL and hash it" "$(hashcmd "$F" "$SIZE" a sha256 "$da")" a
+  add "read the COPY and hash it" "$(hashcmd "$F2" "$SIZE2" b sha256 "$db")" b
+  add "compare the two hashes" 'cmp -s "$T/a.sha256" "$T/b.sha256" && echo IDENTICAL || echo DIFFERENT' cmp2
+  return 0
+}
+
+build_folder(){
+  newplan; local dq lq; dq=$(q "$DIR"); lq=$(q "$LISTP")
+  if [ "$ACTION" = make ]; then
+    add "see how much is in the folder" "du -sh --apparent-size $dq" du
+    add "hash every file one by one, write the list" "cd $dq && find . -type f -print0 | sort -z | $LOOP > $lq" fmake
+    add "look at the list" "wc -l $lq; head -n 3 $lq" show
+  else
+    [ -s "$LISTP" ] || { echo; bad "that list is empty or missing"; return 1; }
+    add "re-hash every file and compare with the list" "cd $dq && sha256sum -c $lq | tee \"\$T/check.out\"" fcheck
+    PLAN_NOTES+=("no progress bar here, each file is reported when it finishes")
+  fi
+  return 0
+}
+
+build_cable(){
+  newplan
+  add "read the drive's CRC error counter" "sudo smartctl -A $(q "$CDEV") | grep -i crc | tee \"\$T/cline\"" cline
+  return 0
+}
+
+save_plan(){
+  local out=$HOME/verify-plan.sh i
+  {
+    echo '#!/bin/bash'
+    echo "# made by verify v$VERSION. read only. every step has its reason above it."
+    echo 'set -o pipefail'
+    printf '%s\n' 'T=$(mktemp -d); trap '\''rm -rf "$T"'\'' EXIT'
+    for i in "${!PLAN_CMD[@]}"; do
+      echo; echo "# ${PLAN_REASON[i]}"; printf '%s\n' "${PLAN_CMD[i]}"
+      [[ ${PLAN_CMD[i]} == *'tee >('* ]] && echo 'sleep 1'
+    done
+  } >"$out" && chmod +x "$out" && echo "${G}saved${N} $out"
+}
+
+s_plan(){
+  local msg="" k k2 i x
+  "$BUILDER" || { anykey; return 1; }
+  printf '\e[?25l'
+  while :; do
+    header
+    echo " ${B}plan${N}  ${D}${#PLAN_CMD[@]} steps · read only, nothing gets written to your drives${N}"; echo
+    for i in "${!PLAN_CMD[@]}"; do
+      printf ' %s%d.%s %s\n' "$C" $((i+1)) "$N" "${PLAN_REASON[i]}"
+      printf '    %s$ %s%s\n' "$D" "$(trunc "${PLAN_CMD[i]}")" "$N"
+    done
+    for x in "${PLAN_NOTES[@]}"; do echo " ${Y}note${N} ${D}$x${N}"; done
+    [ -n "$msg" ] && echo " $msg"
+    echo; echo " ${D}enter run · s save as script · ← back · q quit${N}"
+    IFS= read -rsn1 k || return 2
+    case $k in
+      '') return 0;;
+      s) msg=$(save_plan);;
+      q) return 2;;
+      $'\x7f'|b|0) return 1;;
+      $'\e') k2=''; read -rsn2 -t 0.05 k2
+         case $k2 in '[C') return 0;; '[A'|'[B') :;; *) return 1;; esac;;
+    esac
+  done
+}
+
+# ── run ─────────────────────────────────────────────────
+post_hash(){ # tag rc list
+  local k a all
+  if [ "$2" -ne 0 ]; then
+    bad "read failed. the disk could not deliver the whole file"; RES_READFAIL=1; return
+  fi
+  for k in $(seq 100); do
+    all=1; for a in $3; do [ -s "$T/$1.$a" ] || all=0; done
+    ((all)) && break; sleep .1
+  done
+  ok "read all of it with no errors"
+  for a in $3; do printf '   %s%-6s%s %s\n' "$D" "$a" "$N" "$(<"$T/$1.$a")"; done
+}
+
+fmt_t(){ local s=$1; if ((s>=3600)); then printf '%d:%02d:%02d' $((s/3600)) $((s%3600/60)) $((s%60)); else printf '%02d:%02d' $((s/60)) $((s%60)); fi; }
+
+mkbar(){ # mkbar PERCENT WIDTH
+  local pct=$1 w=$2 fill i a='' b=''
+  fill=$((pct*w/100))
+  for ((i=0;i<w;i++)); do ((i<fill)) && a+=$BF || b+=$BE; done
+  printf '%s%s%s%s%s' "$C" "$a" "$D" "$b" "$N"
+}
+
+vbar(){ # vbar LABEL SIZE : reads pv -n percent lines on stdin, draws on the terminal
+  local label=$1 size=$2 pct last=0 w=$(( $(cols) - 46 )) el rate eta t0=$SECONDS
+  ((w<10)) && w=10; ((w>36)) && w=36
+  while IFS= read -r pct; do
+    [[ $pct =~ ^[0-9]+$ ]] || continue
+    ((pct>100)) && pct=100
+    last=$pct; el=$((SECONDS-t0)); ((el<1)) && el=1
+    rate=$(( size/100*pct/el )); eta=0; ((pct>0)) && eta=$(( el*(100-pct)/pct ))
+    printf '\r   %s%-8s%s %s %3d%%  %9s/s  eta %s ' "$D" "$label" "$N" "$(mkbar $pct $w)" "$pct" "$(hum "$rate")" "$(fmt_t $eta)" >/dev/tty
+  done
+  printf '\r\e[K   %s%-8s%s %s %3d%%  %s\n' "$D" "$label" "$N" "$(mkbar $last $w)" "$last" "$(fmt_t $((SECONDS-t0)))" >/dev/tty
+}
+
+fcheck_run(){ # runs the folder check in the background with a live spinner and counter
+  local cmd=$1 total pid n failed pct w=$(( $(cols) - 50 )) f=0 t0=$SECONDS rc fc
+  ((w<10)) && w=10; ((w>30)) && w=30
+  total=$(wc -l <"$LISTP"); ((total<1)) && total=1
+  : >"$T/check.out"; : >"$T/check.err"
+  eval "$cmd" >/dev/null 2>>"$T/check.err" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    n=$(wc -l <"$T/check.out"); failed=$(grep -c ': FAILED' "$T/check.out")
+    pct=$(( n*100/total )); ((pct>100)) && pct=100
+    if ((failed>0)); then fc=$R; else fc=$G; fi
+    printf '\r %s%s%s checking  %s %d/%d  failed %s%d%s  %s ' "$C" "${SPIN[f%${#SPIN[@]}]}" "$N" "$(mkbar $pct $w)" "$n" "$total" "$fc" "$failed" "$N" "$(fmt_t $((SECONDS-t0)))"
+    f=$((f+1)); sleep 0.1
+  done
+  wait "$pid"; rc=$?
+  n=$(wc -l <"$T/check.out"); failed=$(grep -c ': FAILED' "$T/check.out")
+  printf '\r\e[K'
+  if ((rc==0)); then ok "checked $n files, none failed"
+  else
+    bad "$failed file(s) failed"
+    grep ': FAILED' "$T/check.out" | head -15 | tr -d '\000-\010\013-\037\177' | sed 's/^/     /'
+    [ -s "$T/check.err" ] && head -5 "$T/check.err" | tr -d '\000-\010\013-\037\177' | sed 's/^/     /'
+  fi
+  return $rc
+}
+
+run_one(){ # run_one TAG CMD : runs the command, with the custom bar / spinner where it helps
+  local tag=$1 cmd=$2 sz rep lbl
+  case $tag in
+    p1|p2|a|b)
+      case $tag in p1) lbl=pass1;; p2) lbl=pass2;; a) lbl=original;; b) lbl=copy;; esac
+      [ "$tag" = b ] && sz=$SIZE2 || sz=$SIZE
+      rep="pv -n -i 0.25 -s $sz 2> >(vbar $lbl $sz)"
+      cmd=${cmd/"pv -ptebr -s $sz -N $tag"/"$rep"}
+      eval "$cmd"; local rc=$?; sleep 0.4; return $rc;;
+    fcheck) fcheck_run "$cmd"; return $?;;
+  esac
+  eval "$cmd"
+}
+
+run_plan(){
+  T=$(mktemp -d "${TMPDIR:-/tmp}/verify.XXXXXX") || exit 1; export T
+  RES_READFAIL=0; RES_STABLE=-1; RES_MATCH=-1; RES_CRC=-1; RES_SAME=-1; RES_RC=-1
+  printf '\e[?25h'
+  local i n=${#PLAN_CMD[@]} rc tag a c0 c1
+  for ((i=0;i<n;i++)); do
+    tag=${PLAN_TAG[i]}
+    echo; echo " ${C}${B}[$((i+1))/$n]${N} ${B}${PLAN_REASON[i]}${N}"
+    echo "   ${D}\$ $(clean "${PLAN_CMD[i]}")${N}"
+    log "RUN $(clean "${PLAN_CMD[i]}")"
+    [[ $tag == crc* || $tag == cline ]] && sudo -v
+    run_one "$tag" "${PLAN_CMD[i]}"; rc=$?
+    case $tag in
+      p1|p2) post_hash "$tag" $rc "$LIST";;
+      a|b)   post_hash "$tag" $rc sha256;;
+      cmp)   RES_STABLE=1; for a in $LIST; do cmp -s "$T/p1.$a" "$T/p2.$a" || RES_STABLE=0; done
+             ((RES_STABLE)) && ok "identical on both passes" || bad "hashes changed between passes";;
+      cmp2)  cmp -s "$T/a.sha256" "$T/b.sha256" && RES_SAME=1 || RES_SAME=0
+             ((RES_SAME)) && ok "identical" || bad "different";;
+      crc0)  c0=$(head -1 "$T/crc0" 2>/dev/null); [ -z "$c0" ] && warn "this drive doesn't report CRC errors";;
+      crc1)  c0=$(head -1 "$T/crc0" 2>/dev/null); c1=$(head -1 "$T/crc1" 2>/dev/null)
+             if [[ $c0 =~ ^[0-9]+$ && $c1 =~ ^[0-9]+$ ]]; then
+               if ((c1>c0)); then RES_CRC=1; bad "counter rose $c0 $ARR $c1 while reading"
+               else RES_CRC=0; ok "counter unchanged ($c1)"; fi
+             fi;;
+      want)  [ "$(<"$T/p1.$WAL")" = "$WANT" ] && RES_MATCH=1 || RES_MATCH=0
+             ((RES_MATCH)) && ok "matches the source" || bad "does NOT match the source";;
+      fmake) if [ $rc -eq 0 ]; then ok "list saved: $(clean "$LISTP")"; RES_RC=0; else bad "hashing failed"; RES_RC=1; fi;;
+      fcheck) RES_RC=$rc;;
+    esac
+    ((RES_READFAIL)) && break
+  done
+}
+
+box(){ # box COLOR ICON TITLE MESSAGE
+  local col=$1 icon=$2 title=$3 msg=$4 iw line pad c1 c2 c3 c4 v h i hl=''
+  iw=$(( $(cols) - 8 )); ((iw>62)) && iw=62; ((iw<20)) && iw=20
+  if ((ASCII)); then c1='+'; c2='+'; c3='+'; c4='+'; v='|'; h='-'
+  else c1='╭'; c2='╮'; c3='╰'; c4='╯'; v='│'; h='─'; fi
+  for ((i=0;i<iw+4;i++)); do hl+=$h; done
+  echo
+  printf ' %s%s%s%s%s\n' "$col" "$c1" "$hl" "$c2" "$N"
+  line="$icon $title"; pad=$((iw-${#line}))
+  printf ' %s%s%s  %s%s%s%*s  %s%s%s\n' "$col" "$v" "$N" "$col$B" "$line" "$N" "$pad" '' "$col" "$v" "$N"
+  while IFS= read -r line; do
+    pad=$((iw-${#line})); ((pad<0)) && pad=0
+    printf ' %s%s%s  %s%*s  %s%s%s\n' "$col" "$v" "$N" "$line" "$pad" '' "$col" "$v" "$N"
+  done < <(printf '%s\n' "$msg" | fold -s -w "$iw")
+  printf ' %s%s%s%s%s\n' "$col" "$c3" "$hl" "$c4" "$N"
+}
+
+verdict_file(){
+  local col icon title msg
+  if   ((RES_READFAIL)); then col=$R; icon=$BADM; title="BAD READ"; msg="The disk could not deliver the whole file. Truncated file, bad cable or failing drive."
+  elif ((RES_STABLE==0)); then col=$R; icon=$BADM; title="CORRUPT READS"; msg="The hashes changed between passes. The cable, drive or RAM is altering data. Fix that first."
+  elif ((RES_CRC==1)); then col=$R; icon=$BADM; title="CABLE"; msg="The CRC error counter rose during the reads. Replace the SATA cable."
+  elif ((RES_MATCH==0)); then col=$R; icon=$BADM; title="BAD FILE"; msg="Reads fine but does not match the source hash. Re-download it."
+  elif ((RES_MATCH==1)); then col=$G; icon=$OKM; title="VERIFIED"; msg="Complete, and it matches the source hash."
+  elif ((RES_STABLE==1)); then col=$Y; icon='!'; title="STABLE"; msg="Reads are consistent. No source hash was given, so the contents are unproven."
+  else col=$Y; icon='!'; title="READABLE"; msg="Read to the end without errors. One pass and no source hash, so that is all it proves."; fi
+  box "$col" "$icon" "$title" "$msg"; log "VERDICT $title"
+}
+
+verdict_compare(){
+  local col icon title msg
+  if ((RES_READFAIL)); then col=$R; icon=$BADM; title="BAD READ"; msg="One of the files could not be read to the end."
+  elif ((RES_SAME==1)); then col=$G; icon=$OKM; title="IDENTICAL"; msg="The copy matches the original."
+  else col=$R; icon=$BADM; title="DIFFERENT"; msg="The copy is not the same as the original. Copy it again."; fi
+  box "$col" "$icon" "$title" "$msg"; log "VERDICT $title"
+}
+
+verdict_folder(){
+  local col icon title msg bad_n
+  if [ "$ACTION" = make ]; then
+    if ((RES_RC==0)); then col=$G; icon=$OKM; title="LIST SAVED"; msg="Later, use 'check a folder' with the same list to spot changes."
+    else col=$R; icon=$BADM; title="FAILED"; msg="See the errors above."; fi
+  else
+    bad_n=$(grep -c ': FAILED' "$T/check.out" 2>/dev/null)
+    if ((RES_RC==0)); then col=$G; icon=$OKM; title="VERIFIED"; msg="Every file matches the list."
+    else col=$R; icon=$BADM; title="MISMATCH"; msg="${bad_n:-Some} file(s) failed: changed, missing or unreadable. Re-copy or re-download those."; fi
+  fi
+  box "$col" "$icon" "$title" "$msg"; log "VERDICT $title"
+}
+
+post_cable(){
+  local count sn prev col icon title msg
+  count=$(awk '{print $NF}' "$T/cline" 2>/dev/null | head -1)
+  if ! [[ $count =~ ^[0-9]+$ ]]; then
+    box "$Y" '!' "NO DATA" "This drive does not report a CRC counter (NVMe and some USB bridges don't)."; return
+  fi
+  sn=$(lsblk -dno SERIAL "$CDEV" 2>/dev/null | tr -d ' '); [ -z "$sn" ] && sn=$(basename "$CDEV")
+  prev=$(awk -v k="$sn" '$1==k{print $2}' "$STATE/crc.txt" 2>/dev/null)
+  { awk -v k="$sn" '$1!=k' "$STATE/crc.txt" 2>/dev/null; echo "$sn $count $(date +%F)"; } >"$STATE/crc.new" && mv "$STATE/crc.new" "$STATE/crc.txt"
+  if [ -z "$prev" ]; then col=$Y; icon='!'; title="BASELINE"; msg="Count is $count. It is a lifetime counter, so one number says little. Run this again after heavy use."
+  elif ((count>prev)); then col=$R; icon=$BADM; title="ROSE"; msg="$prev $ARR $count since the last check. The cable or port is corrupting data. Replace the cable."
+  else col=$G; icon=$OKM; title="STABLE"; msg="Still $count since the last check."; fi
+  box "$col" "$icon" "$title" "$msg"; log "VERDICT $CDEV $title"
+}
+
+s_run(){
+  header
+  case $MODE in
+    file) kv file "$(clean "$(basename "$F")")"; kv size "$(hum "$SIZE") ($SIZE bytes)"
+          kv disk "$(clean "$SRC") · ${FSTYPE:-?}";;
+    compare) kv original "$(clean "$F")"; kv copy "$(clean "$F2")"
+          kv sizes "$SIZE vs $SIZE2 bytes"
+          [ "$SIZE" != "$SIZE2" ] && warn "sizes differ, the copy is already wrong (cut off?)";;
+    folder) kv folder "$(clean "$DIR")"; kv list "$(clean "$LISTP")";;
+    cable) kv drive "$CDEV";;
+  esac
+  run_plan
+  case $MODE in
+    file) verdict_file;; compare) verdict_compare;; folder) verdict_folder;; cable) post_cable;;
+  esac
+  rm -rf "$T"; T=""
+  anykey; return 3
+}
+
+# ── steps ───────────────────────────────────────────────
+s_file(){
+  ask_path "pick the file to check" f || return 1
+  F=$PICKED; SIZE=$(stat -c %s -- "$F"); detect_dev "$F"; CABLE=1; return 0
+}
+
+s_opts(){
+  local rc w cl
+  while :; do
+    local CAB_OK=0; [ "$TRAN" = sata ] && command -v smartctl >/dev/null && CAB_OK=1
+    ((CAB_OK)) || CABLE=0
+    if ((CAB_OK)); then ((CABLE)) && cl="on  (watches /dev/$DEV)" || cl="off"
+    elif [ "$TRAN" = sata ]; then cl="n/a (install smartmontools)"
+    else cl="n/a (not a SATA drive)"; fi
+    MENU_CUR=${SEL:-0}
+    menu "options" "pick a line to change it" \
+      "passes        $PASSES   ${D}(2 = read twice and compare)${N}" \
+      "hashes        $([ "$ALGOS" = all ] && echo 'md5 + sha1 + sha256' || echo 'sha256 only')" \
+      "source hash   ${WANT:-${D}none${N}}" \
+      "cable watch   $cl" \
+      "${G}continue${N}  $ARR  see the plan"
+    rc=$?; case $rc in 1) return 1;; 2) return 2;; esac
+    case $SEL in
+      0) PASSES=$((3-PASSES));;
+      1) [ "$ALGOS" = all ] && ALGOS=sha256 || ALGOS=all;;
+      2) if prompt "source hash" "paste the hash from the download page (md5 32, sha1 40, sha256 64 characters).\n empty clears it. '<' cancels."; then
+           w=${ANS,,}; w=${w//[[:space:]]/}
+           if [ -z "$w" ]; then WANT=""
+           elif [[ $w =~ ^[0-9a-f]+$ && ( ${#w} -eq 32 || ${#w} -eq 40 || ${#w} -eq 64 ) ]]; then WANT=$w
+           else header; bad "that isn't a 32, 40 or 64 character hex hash"; anykey; fi
+         fi;;
+      3) ((CAB_OK)) && CABLE=$((1-CABLE));;
+      4) return 0;;
+    esac
+  done
+}
+
+s_cmp1(){ ask_path "pick the ORIGINAL file" f || return 1; F=$PICKED; SIZE=$(stat -c %s -- "$F"); return 0; }
+s_cmp2(){ ask_path "pick the COPY" f || return 1; F2=$PICKED; SIZE2=$(stat -c %s -- "$F2"); return 0; }
+
+s_fact(){
+  MENU_CUR=0
+  menu "what do you want to do with a folder?" "" \
+    "make a hash list   record what's in the folder right now" \
+    "check a folder     compare it against a list you made before"
+  case $? in 1) return 1;; 2) return 2;; esac
+  [ $SEL -eq 0 ] && ACTION=make || ACTION=check; return 0
+}
+s_fdir(){ ask_path "pick the folder" d || return 1; DIR=$(realpath -- "$PICKED"); return 0; }
+s_flist(){
+  local nm def
+  nm=$(printf '%s' "$(basename "$DIR")" | tr -c 'A-Za-z0-9._-' _); [ -z "$nm" ] && nm=root
+  def="$HOME/verify-$nm.sha256"
+  if [ "$ACTION" = make ]; then ask_path "where should the hash list be saved?" out "$def" || return 1
+  else [ -f "$def" ] || def=""; ask_path "pick the hash list to check against" f "$def" || return 1; fi
+  LISTP=$(realpath -- "$PICKED"); return 0
+}
+
+s_cdisk(){
+  local -a devs=() labs=() d
+  while read -r d; do
+    devs+=("$d"); labs+=("$(clean "$d  $(lsblk -dno SIZE,MODEL,TRAN "$d" 2>/dev/null | tr -s ' ')")")
+  done < <(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}')
+  ((${#devs[@]})) || { header; bad "no disks found"; anykey; return 1; }
+  MENU_CUR=0
+  menu "which drive?" "SATA drives report cable errors. NVMe and some USB bridges don't." "${labs[@]}"
+  case $? in 1) return 1;; 2) return 2;; esac
+  CDEV=${devs[SEL]}; return 0
+}
+
+flow(){
+  local -a st=("$@"); local i=0 r
+  while ((i<${#st[@]})); do
+    STEP_I=$i; "${st[i]}"; r=$?
+    case $r in 0) i=$((i+1));; 1) i=$((i-1)); ((i<0)) && return 0;; 2) return 2;; 3) return 0;; esac
+  done
+  return 0
+}
+
+main(){
+  need pv pv || exit 1
+  while :; do
+    STEP_NAMES=(); STEP_I=0; MENU_CUR=0
+    menu "what do you want to do?" "" \
+      "check a file       read it, hash it, match it to a source hash" \
+      "compare two files  original vs copy" \
+      "folder hash list   make a list, or check a folder against one" \
+      "cable check        SATA CRC error counter"
+    case $? in 1|2) break;; esac
+    SEL0=$SEL; SEL=0
+    case $SEL0 in
+      0) MODE=file; STEP_NAMES=(file options plan run); BUILDER=build_file
+         flow s_file s_opts s_plan s_run;;
+      1) MODE=compare; STEP_NAMES=(original copy plan run); BUILDER=build_compare
+         flow s_cmp1 s_cmp2 s_plan s_run;;
+      2) MODE=folder; STEP_NAMES=(action folder list plan run); BUILDER=build_folder
+         flow s_fact s_fdir s_flist s_plan s_run;;
+      3) MODE=cable; STEP_NAMES=(drive plan run); BUILDER=build_cable
+         flow s_cdisk s_plan s_run;;
+    esac
+    [ $? -eq 2 ] && break
+  done
+  printf '\e[H\e[J'
+}
+main
